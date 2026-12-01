@@ -1,6 +1,6 @@
 # Amazon review sentiment analysis
 
-> NLP pipeline that analyzes 100,000+ Amazon product reviews using two
+> NLP pipeline that analyzes 50,000+ Amazon product reviews using two
 > approaches — NLTK VADER and a RoBERTa transformer model — and compares
 > their accuracy on real-world review data.
 

@@ -1,76 +1,155 @@
-import nltk
+import os
+import re
 import numpy as np
-import matplotlib.pyplot as plt
-import seaborn as sns
-import streamlit as st
-from tqdm.notebook import tqdm
+import pandas as pd
+import torch
+import nltk
+from nltk.sentiment import SentimentIntensityAnalyzer
 from transformers import AutoTokenizer, AutoModelForSequenceClassification
 from scipy.special import softmax
-from nltk.sentiment import SentimentIntensityAnalyzer
-#from tqdm notebook import tqdm
-import pandas as pd
-plt.style.use('ggplot')
-nltk.download('punkt')
-nltk.download('averaged_perceptron_tagger_eng')
-nltk.download('maxent_ne_chunker_tab')
-nltk.download('punkt_tab')
-nltk.download('vader_lexicon')
-data=pd.read_csv('C:\\Users\\vishn\\Documents\\keerthana jobs\\reviews\\Reviews.csv')
-data=data.head(1000)
-ax=data['Score'].value_counts().sort_index().plot(kind='bar',color='blue',title="counting review by score",figsize=(6,6))
-ax.set_xlabel('Review Score')
-#plt.show()
-example=data['Text'][50]
-#this is using the nltk library basic word tokenization and pos tagging
-tokens=nltk.word_tokenize(example)
-tokens[:10]
-tagged=nltk.pos_tag(tokens)
-#entities=nltk.chunk.ne_chunk(tagged)
-#entities.pprint()
-#this is using the vader sentiment analysis
-sia=SentimentIntensityAnalyzer()
-sentiment=sia.polarity_scores(example)
-res={}
-for i,row in tqdm(data.iterrows(),total=len(data)):
-    text=row['Text']
-    id=row['Id']
-    res[id]=sia.polarity_scores(text)
-vaders=pd.DataFrame(res).T
-vaders=vaders.reset_index().rename(columns={'index':'Id'})
-vaders=vaders.merge(data,how='left')
-ax=sns.barplot(x='Score',y='compound',data=vaders)
-ax.set_title("Average Compound Sentiment Score by Review Score")
-#plt.show()
-fig,axs=plt.subplots(1,3,figsize=(12,3))
-axs=axs.flatten()
-sns.barplot(data=vaders,x='Score',y='pos',ax=axs[0])
-sns.barplot(data=vaders,x='Score',y='neu',ax=axs[1])
-sns.barplot(data=vaders,x='Score',y='neg',ax=axs[2])
-axs[0].set_title('Positive Sentiment by Review Score')
-axs[1].set_title('Neutral Sentiment by Review Score')
-axs[2].set_title('Negative Sentiment by Review Score') 
-#plt.show()
-#this is using the transformer model for sentiment analysis
-#the model is trained usinga pretrainedmodel from cardiffnlp
-#provided by huggingface
-model=f"cardiffnlp/twitter-roberta-base-sentiment-latest"
-tokenizer=AutoTokenizer.from_pretrained(model)
-pt_model=AutoModelForSequenceClassification.from_pretrained(model)
-encoded_text = tokenizer(example, return_tensors='pt')
-output = model(**encoded_text)
-scores = output[0][0].detach().numpy()
-scores = softmax(scores)
-scores_dict = {
-    'roberta_neg' : scores[0],
-    'roberta_neu' : scores[1],
-    'roberta_pos' : scores[2]
-}
-print(scores_dict)
-#a horizontal bar plot for the roberta sentiment scores
-labels = ["Positive", "Neutral", "Negative"]
-values = [scores_dict['roberta_pos'], scores_dict['roberta_neu'], scores_dict['roberta_neg']]
-plt.figure()
-plt.barh(labels, values)
-plt.xlim(0, 1)
-plt.title("Sentiment Scores")
-plt.show()
+from sklearn.metrics import accuracy_score, precision_recall_fscore_support, confusion_matrix
+
+for pkg in ["vader_lexicon", "punkt", "punkt_tab"]:
+    nltk.download(pkg, quiet=True)
+
+DATA_PATH = "Reviews.csv"
+N = 5000
+SEED = 42
+CHECKPOINT = "roberta_checkpoint.csv"
+BATCH = 32
+LABELS = ["negative", "neutral", "positive"]
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+print("Device:", DEVICE)
+
+# ---------- Load a reproducible random sample ----------
+full = pd.read_csv(DATA_PATH)
+data = full.sample(n=N, random_state=SEED).reset_index(drop=True)
+data["text"] = data["Text"].astype(str)
+print("Sampled rows:", len(data))
+
+def stars_to_label(s):
+    if s >= 4:
+        return "positive"
+    if s <= 2:
+        return "negative"
+    return "neutral"
+
+data["reference"] = data["Score"].apply(stars_to_label)
+
+# ---------- VADER ----------
+sia = SentimentIntensityAnalyzer()
+
+def vader_label(c):
+    if c >= 0.05:
+        return "positive"
+    if c <= -0.05:
+        return "negative"
+    return "neutral"
+
+data["vader_compound"] = data["text"].apply(lambda t: sia.polarity_scores(t)["compound"])
+data["vader_pred"] = data["vader_compound"].apply(vader_label)
+
+# ---------- RoBERTa with checkpointing ----------
+model_name = "cardiffnlp/twitter-roberta-base-sentiment-latest"
+tok = AutoTokenizer.from_pretrained(model_name)
+mdl = AutoModelForSequenceClassification.from_pretrained(model_name).to(DEVICE).eval()
+id2label = {int(k): v.lower() for k, v in mdl.config.id2label.items()}
+label2idx = {v: k for k, v in id2label.items()}
+
+done_ids = set()
+if os.path.exists(CHECKPOINT):
+    done_ids = set(pd.read_csv(CHECKPOINT)["Id"])
+    print("Resuming: already scored", len(done_ids))
+
+todo = data[~data["Id"].isin(done_ids)].copy()
+todo["_len"] = todo["text"].str.len()
+todo = todo.sort_values("_len")   # similar lengths batch together, less padding
+
+def flush(rows):
+    if rows:
+        pd.DataFrame(rows).to_csv(CHECKPOINT, mode="a",
+                                  header=not os.path.exists(CHECKPOINT), index=False)
+
+rows = []
+for start in range(0, len(todo), BATCH):
+    chunk = todo.iloc[start:start + BATCH]
+    enc = tok(chunk["text"].tolist(), return_tensors="pt", padding=True,
+              truncation=True, max_length=512)
+    enc = {k: v.to(DEVICE) for k, v in enc.items()}
+    with torch.no_grad():
+        probs = softmax(mdl(**enc).logits.cpu().numpy(), axis=1)
+    for id_, p in zip(chunk["Id"], probs):
+        rows.append({
+            "Id": id_,
+            "roberta_pred": id2label[int(p.argmax())],
+            "roberta_neg": p[label2idx["negative"]],
+            "roberta_neu": p[label2idx["neutral"]],
+            "roberta_pos": p[label2idx["positive"]],
+        })
+    if len(rows) >= 2000:
+        flush(rows)
+        rows = []
+    if (start // BATCH) % 100 == 0:
+        print(f"RoBERTa progress: {start + len(chunk)}/{len(todo)}")
+flush(rows)
+
+rob = pd.read_csv(CHECKPOINT).drop_duplicates("Id")
+data = data.merge(rob, on="Id", how="left")
+missing = data["roberta_pred"].isna().sum()
+print("Rows without RoBERTa output:", missing)
+
+# ---------- Rubric 1 & 2: accuracy, precision, recall, F1 ----------
+def evaluate(pred_col):
+    y, p = data["reference"], data[pred_col]
+    acc = accuracy_score(y, p)
+    prec, rec, f1, _ = precision_recall_fscore_support(y, p, labels=LABELS, zero_division=0)
+    per_class = pd.DataFrame({"precision": prec, "recall": rec, "f1": f1}, index=LABELS)
+    cm = pd.DataFrame(confusion_matrix(y, p, labels=LABELS), index=LABELS, columns=LABELS)
+    return acc, per_class, cm
+
+for name, col in [("VADER", "vader_pred"), ("RoBERTa", "roberta_pred")]:
+    acc, per_class, cm = evaluate(col)
+    print(f"\n=== {name} === Accuracy: {acc:.3f}")
+    print(per_class.round(3))
+    print("Confusion matrix (rows = reference, columns = predicted):")
+    print(cm)
+
+# ---------- Rubric 3: accuracy by review length ----------
+data["word_count"] = data["text"].str.split().str.len()
+data["length_bucket"] = pd.cut(data["word_count"], bins=[0, 20, 60, 100000],
+                               labels=["short (<=20 words)", "medium (21-60)", "long (>60)"])
+data["vader_correct"] = data["vader_pred"] == data["reference"]
+data["roberta_correct"] = data["roberta_pred"] == data["reference"]
+
+by_length = data.groupby("length_bucket", observed=True).agg(
+    n=("Id", "count"),
+    vader_accuracy=("vader_correct", "mean"),
+    roberta_accuracy=("roberta_correct", "mean"),
+)
+print("\n=== Accuracy by review length ===")
+print(by_length.round(3))
+
+# ---------- Rubric 4: accuracy with and without negation ----------
+NEGATION = re.compile(r"\b(not|no|never|nothing|nobody)\b|n't\b", re.IGNORECASE)
+data["has_negation"] = data["text"].apply(lambda t: bool(NEGATION.search(t)))
+
+by_negation = data.groupby("has_negation").agg(
+    n=("Id", "count"),
+    vader_accuracy=("vader_correct", "mean"),
+    roberta_accuracy=("roberta_correct", "mean"),
+)
+print("\n=== Accuracy with and without negation ===")
+print(by_negation.round(3))
+
+# ---------- Rubric 5: sample of disagreements for manual tagging ----------
+disagree = data[data["vader_pred"] != data["roberta_pred"]]
+print(f"\nTotal disagreements: {len(disagree)}")
+to_tag = disagree.sample(n=min(200, len(disagree)), random_state=SEED).copy()
+to_tag["error_type"] = ""   # sarcasm / negation / mixed / label_noise / other
+to_tag["notes"] = ""
+to_tag[["Id", "text", "Score", "reference", "vader_pred", "roberta_pred",
+        "error_type", "notes"]].to_csv("disagreements_to_tag.csv", index=False)
+print("Exported 200-review tagging sample to disagreements_to_tag.csv")
+
+data.to_csv("results_full.csv", index=False)
+print("Saved results_full.csv")
